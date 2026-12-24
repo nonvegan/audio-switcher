@@ -1,0 +1,86 @@
+# Builds the Windows program, tests it and tries it on Windows.
+#
+# A tag like v0.1.0 makes a release with it. Started by hand (Actions, Release, Run workflow), it makes no release, and
+# the program is kept with that run for a week.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST: 1.100.1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - run: rustup toolchain install $RUST --profile minimal --target x86_64-pc-windows-gnu && rustup default $RUST
+      - run: cargo test --locked
+      - run: ./windows.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audio-switcher
+          path: |
+            dist/audio-switcher.exe
+            dist/LICENSES.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  try:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: audio-switcher
+      - name: Start it, start it again, close it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Check($what, $fine) { if ($fine) { "ok: $what" } else { throw "failed: $what" } }
+          $program = (Resolve-Path audio-switcher.exe).Path
+          $first = Start-Process $program -PassThru
+          foreach ($i in 1..60) { $first.Refresh(); if ($first.MainWindowTitle -or $first.HasExited) { break }; Start-Sleep -Milliseconds 500 }
+          Check 'the window opens' ($first.MainWindowTitle -eq 'Audio Switcher')
+          $second = Start-Process $program -PassThru
+          Check 'a second start ends by itself' ($second.WaitForExit(10000))
+          Check 'the first one still runs' (-not $first.HasExited)
+          [void]$first.CloseMainWindow()
+          Check 'it closes' ($first.WaitForExit(10000))
+          Check 'without an error' ($first.ExitCode -eq 0)
+
+  release:
+    needs: try
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: audio-switcher
+      - run: sha256sum audio-switcher.exe LICENSES.txt > SHA256SUMS && cat SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" audio-switcher.exe LICENSES.txt SHA256SUMS --repo "$GITHUB_REPOSITORY"
+          --verify-tag --title "Audio Switcher ${GITHUB_REF_NAME#v}" --generate-notes
