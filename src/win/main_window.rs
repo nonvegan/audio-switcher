@@ -9,6 +9,7 @@ use audio_switcher::cycle::next_devices;
 use audio_switcher::device_id::DeviceId;
 use audio_switcher::hotkey::{ALT, CONTROL, HotKey, SHIFT, WIN};
 use audio_switcher::settings::{self, Settings};
+use audio_switcher::update::{Release, Version};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, RDW_ALLCHILDREN,
@@ -21,6 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, RegisterHotKey, SendInput,
     UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
 };
+use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -29,6 +31,7 @@ use super::hotkey_window::{self, Question};
 use super::icons::{self, Corner, Icon, Picture};
 use super::registry;
 use super::tray::Tray;
+use super::update::{self, News, Updates};
 use super::util::{below, control, high, instance, low, open, send, set_font, show_error};
 
 const CLASS: PCWSTR = w!("AudioSwitcherRust");
@@ -38,9 +41,18 @@ const PAGE_CLASS: PCWSTR = w!("AudioSwitcherRustPage");
 const TRAY_CLICKED: u32 = WM_APP + 1;
 const DEVICES_CHANGED: u32 = WM_APP + 2;
 const COME_FORWARD: u32 = WM_APP + 3;
+const UPDATE_NEWS: u32 = WM_APP + 4;
 
 const DEVICES_TIMER: usize = 1;
 const TRAY_TIMER: usize = 2;
+const UPDATE_TIMER: usize = 3;
+
+const ONE_DAY: u32 = 24 * 60 * 60 * 1000;
+/// Width and height of the window. Wide enough for the names of all tabs.
+const SMALLEST: (i32, i32) = (345, 400);
+
+/// Not a real address: a click on this link looks for a newer version.
+const CHECK_NOW: &str = "check-now";
 
 // Numbers of the controls. 1 and 2 are left out: Windows uses them for the Enter and Escape keys.
 const TABS: u16 = 10;
@@ -61,7 +73,7 @@ const SS_ICON: u32 = 3;
 const TRY_HOTKEY: i32 = 0;
 
 /// The checkboxes on the Settings tab: the setting, the text next to it, and the longer explanation.
-const SWITCHES: [(&str, &str, &str); 10] = [
+const SWITCHES: [(&str, &str, &str); 11] = [
     (settings::CLOSE_TO_TRAY, "Close to Tray", "Closes Audio Switcher main window to the system tray"),
     (settings::START_WITH_WINDOWS, "Start when Windows starts", "Starts Audio Switcher when Windows starts"),
     (settings::START_MINIMIZED, "Start minimized", "Hides the main window when started"),
@@ -80,14 +92,15 @@ const SWITCHES: [(&str, &str, &str); 10] = [
     (settings::SHOW_UNKNOWN_IN_HOTKEYS, "Show unknown devices in hotkey list", ""),
     (settings::SHOW_DISCONNECTED, "Show disconnected devices", ""),
     (settings::DEVICE_ICON_IN_TRAY, "Show default playback device icon in tray", ""),
+    (settings::TELL_ABOUT_UPDATES, "Tell me when there's an update", "Asks GitHub at the start and once a day"),
 ];
 
 const ABOUT: &str = "\
 Switches the sound device from the tray, with a hotkey or from this window.\n\n\
 <a href=\"https://github.com/nonvegan/audio-switcher\">Source</a>  \u{b7}  \
-<a href=\"https://github.com/nonvegan/audio-switcher/releases\">Updates</a>  \u{b7}  \
-<a href=\"https://github.com/nonvegan/audio-switcher/issues\">Report a problem</a>\n\n\
-An unofficial rewrite in Rust of <a href=\"https://github.com/xenolightning/AudioSwitcher_v1\">Audio Switcher 1.8</a> \
+<a href=\"https://github.com/nonvegan/audio-switcher/issues\">Report a problem</a>\n\
+<a href=\"check-now\">Check for updates</a>\n\n\
+Based on <a href=\"https://github.com/xenolightning/AudioSwitcher_v1\">Audio Switcher 1.8</a> \
 by Sean Chapman, copyright \u{a9} 2018 Forty One Ltd.\n\n\
 Open source under the \
 <a href=\"https://github.com/nonvegan/audio-switcher/blob/main/LICENSE\">Microsoft Public License</a>.";
@@ -118,6 +131,13 @@ struct App {
     title_font: Cell<HFONT>,
     tray: Tray,
     audio: Audio,
+    updates: Updates,
+    /// The newer release, once we know about one.
+    newer: RefCell<Option<Release>>,
+    /// The user is waiting for the answer, so "nothing new" and problems are shown too.
+    asked_for_updates: Cell<bool>,
+    installing: Cell<bool>,
+    told_about_newer: Cell<bool>,
     settings: RefCell<Settings>,
     devices: RefCell<Vec<Device>>,
     hotkeys: RefCell<Vec<HotKey>>,
@@ -151,11 +171,11 @@ pub fn show_running_one() {
     }
 }
 
-pub fn run() -> Result<()> {
+pub fn run(just_updated: bool) -> Result<()> {
     let settings = open_settings()?;
     let app = Rc::new(App::new(settings)?);
     APP.set(Some(app.clone()));
-    app.start();
+    app.start(just_updated);
 
     let mut message = MSG::default();
     unsafe {
@@ -273,6 +293,11 @@ impl App {
             title_font: Cell::default(),
             tray: Tray::new(window, TRAY_CLICKED),
             audio: Audio::new(window, DEVICES_CHANGED)?,
+            updates: Updates::new(window, UPDATE_NEWS),
+            newer: RefCell::default(),
+            asked_for_updates: Cell::new(false),
+            installing: Cell::new(false),
+            told_about_newer: Cell::new(false),
             settings: RefCell::new(settings),
             devices: RefCell::default(),
             hotkeys: RefCell::new(hotkeys),
@@ -287,7 +312,7 @@ impl App {
     }
 
     /// Everything that happens once, after the window exists and before it shows.
-    fn start(&self) {
+    fn start(&self, just_updated: bool) {
         self.prepare_controls();
         for (index, (name, _, _)) in SWITCHES.iter().enumerate() {
             send(self.switches[index], BM_SETCHECK, self.is_on(name) as usize, 0);
@@ -295,7 +320,9 @@ impl App {
         self.apply_start_with_windows();
 
         self.read_devices();
-        for name in [settings::STARTUP_PLAYBACK, settings::STARTUP_RECORDING] {
+        // An update is not a new start for the user: the device that they chose stays.
+        let chosen = [settings::STARTUP_PLAYBACK, settings::STARTUP_RECORDING];
+        for name in chosen.into_iter().filter(|_| !just_updated) {
             let device = self.settings.borrow().device(name).and_then(|id| self.device(&id));
             if let Some(device) = device.filter(|device| device.state == State::Active) {
                 self.switch_or_warn(&device);
@@ -310,6 +337,7 @@ impl App {
         if !self.is_on(settings::START_MINIMIZED) {
             let _ = unsafe { ShowWindow(self.window, SW_SHOW) };
         }
+        self.look_for_updates();
     }
 
     // ---- Settings ----
@@ -337,6 +365,7 @@ impl App {
             settings::SHOW_UNKNOWN_IN_HOTKEYS => self.fill_hotkey_list(),
             settings::SHOW_DISABLED | settings::SHOW_DISCONNECTED => self.fill_device_lists(),
             settings::DEVICE_ICON_IN_TRAY => self.refresh_tray(),
+            settings::TELL_ABOUT_UPDATES => self.look_for_updates(),
             _ => {}
         }
     }
@@ -360,7 +389,7 @@ impl App {
     fn read_devices(&self) {
         match self.audio.devices() {
             Ok(devices) => *self.devices.borrow_mut() = devices,
-            Err(error) => self.tray.warn("Audio Switcher", &format!("Can't read the sound devices: {error}")),
+            Err(error) => self.warn("Audio Switcher", &format!("Can't read the sound devices: {error}")),
         }
     }
 
@@ -414,7 +443,7 @@ impl App {
 
     fn warn_if_failed(&self, device: &Device, result: Result<()>) {
         if let Err(error) = result {
-            self.tray.warn(&format!("Can't switch to {}", device.full_name), &error.message());
+            self.warn(&format!("Can't switch to {}", device.full_name), &error.message());
         }
     }
 
@@ -717,6 +746,11 @@ impl App {
         }
     }
 
+    fn warn(&self, title: &str, text: &str) {
+        self.told_about_newer.set(false); // A click on this message is not about the update.
+        self.tray.warn(title, text);
+    }
+
     fn tray_clicked(&self, mouse: u32) {
         match mouse {
             // It may become a double-click, so wait before doing something.
@@ -729,6 +763,7 @@ impl App {
                 self.come_forward();
             }
             WM_RBUTTONUP => self.show_tray_menu(),
+            NIN_BALLOONUSERCLICK if self.told_about_newer.get() => self.offer_update(),
             _ => {}
         }
     }
@@ -736,6 +771,7 @@ impl App {
     fn show_tray_menu(&self) {
         const OPEN: usize = 1;
         const EXIT: usize = 2;
+        const UPDATE: usize = 3;
         const FIRST_DEVICE: usize = 10;
         let favourites: Vec<DeviceId> = self.favourites().into_iter().map(|device| device.id).collect();
         let mut devices = Vec::new();
@@ -751,6 +787,10 @@ impl App {
                 menu.add_line();
             }
         }
+        let newer = self.newer.borrow().as_ref().map(|release| release.version);
+        if let Some(version) = newer {
+            menu.add(UPDATE, &format!("Update to {version}..."), false, !self.installing.get());
+        }
         menu.add(OPEN, "Open Preferences", false, true);
         menu.add(EXIT, "Exit", false, true);
 
@@ -760,6 +800,7 @@ impl App {
             0 => {}
             OPEN => self.come_forward(),
             EXIT => self.exit(),
+            UPDATE => self.offer_update(),
             choice => {
                 if let Some(device) = choice.checked_sub(FIRST_DEVICE).and_then(|index| devices.get(index)) {
                     self.switch_or_warn(device);
@@ -767,6 +808,70 @@ impl App {
                 }
             }
         }
+    }
+
+    // ---- Updates ----
+
+    /// Now, and again tomorrow. Without the setting, the program never asks by itself.
+    fn look_for_updates(&self) {
+        if !self.is_on(settings::TELL_ABOUT_UPDATES) {
+            let _ = unsafe { KillTimer(Some(self.window), UPDATE_TIMER) };
+            return;
+        }
+        self.updates.check();
+        unsafe { SetTimer(Some(self.window), UPDATE_TIMER, ONE_DAY, None) };
+    }
+
+    fn update_news(&self, news: News) {
+        match news {
+            News::Found(release) => {
+                let version = release.version;
+                *self.newer.borrow_mut() = Some(release);
+                if self.asked_for_updates.replace(false) {
+                    self.offer_update();
+                } else {
+                    self.tray.tell("Audio Switcher Update", &format!("Click here to update to {version}"));
+                    self.told_about_newer.set(true);
+                }
+            }
+            News::Nothing if self.asked_for_updates.replace(false) => {
+                self.ask(&format!("Version {} is the latest.", Version::of_this_program()), MB_OK | MB_ICONINFORMATION);
+            }
+            News::CheckFailed(problem) if self.asked_for_updates.replace(false) => {
+                show_error(Some(self.window), &format!("Can't look for updates.\n\n{problem}"));
+            }
+            News::Nothing | News::CheckFailed(_) => {}
+            News::Installed => match update::start_new_program() {
+                Ok(()) => self.exit(),
+                Err(error) => show_error(Some(self.window), &format!("Please start Audio Switcher again.\n\n{error}")),
+            },
+            News::InstallFailed(problem) => {
+                self.installing.set(false);
+                let text = format!("The update failed.\n\n{problem}\n\nOpen the download page instead?");
+                if self.ask(&text, MB_YESNO | MB_ICONWARNING) == IDYES {
+                    open(update::PAGE, "");
+                }
+            }
+        }
+    }
+
+    fn offer_update(&self) {
+        let release = self.newer.borrow().clone();
+        let Some(release) = release.filter(|_| !self.installing.get()) else { return };
+        // Set now, because the question can be opened a second time from the tray.
+        self.installing.set(true);
+        let (new, this) = (release.version, Version::of_this_program());
+        let text = format!("Version {new} is available. You have {this}.\n\nDownload it and restart Audio Switcher?");
+        if self.ask(&text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            self.updates.install(release);
+        } else {
+            self.installing.set(false);
+        }
+    }
+
+    fn ask(&self, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+        let text = HSTRING::from(text);
+        unsafe { MessageBoxW(Some(self.window), &text, w!("Audio Switcher"), style | MB_SETFOREGROUND) }
     }
 
     // ---- The window ----
@@ -792,15 +897,16 @@ impl App {
     fn place_window(&self) {
         let (width, height) = {
             let settings = self.settings.borrow();
-            (settings.number(settings::WINDOW_WIDTH, 300), settings.number(settings::WINDOW_HEIGHT, 400))
+            let (width, height) = (settings.number(settings::WINDOW_WIDTH, 0), settings.number(settings::WINDOW_HEIGHT, 0));
+            (width.max(SMALLEST.0), height.max(SMALLEST.1))
         };
         let mut screen = RECT::default();
         unsafe {
             let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut screen as *mut _ as *mut _), Default::default());
         }
         let (screen_width, screen_height) = (screen.right - screen.left, screen.bottom - screen.top);
-        let width = self.scale(width.clamp(290, 4000)).min(screen_width);
-        let height = self.scale(height.clamp(400, 4000)).min(screen_height);
+        let width = self.scale(width.min(4000)).min(screen_width);
+        let height = self.scale(height.min(4000)).min(screen_height);
         let (x, y) = (screen.left + (screen_width - width) / 2, screen.top + (screen_height - height) / 2);
         let _ = unsafe { MoveWindow(self.window, x, y, width, height, false) };
     }
@@ -1018,7 +1124,14 @@ impl App {
         if header.hwndFrom == self.about[3] && matches!(header.code, NM_CLICK | NM_RETURN) {
             let link = unsafe { &*(lparam.0 as *const NMLINK) };
             let end = link.item.szUrl.iter().position(|unit| *unit == 0).unwrap_or(link.item.szUrl.len());
-            open(&String::from_utf16_lossy(&link.item.szUrl[..end]), "");
+            match String::from_utf16_lossy(&link.item.szUrl[..end]).as_str() {
+                CHECK_NOW if self.newer.borrow().is_some() => self.offer_update(),
+                CHECK_NOW => {
+                    self.asked_for_updates.set(true);
+                    self.updates.check();
+                }
+                address => open(address, ""),
+            }
         }
         for page in &self.device_pages {
             if header.hwndFrom == page.set_as && header.code == BCN_DROPDOWN {
@@ -1060,7 +1173,7 @@ impl App {
             WM_EXITSIZEMOVE => self.save_window_size(),
             WM_GETMINMAXINFO => {
                 let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-                info.ptMinTrackSize = POINT { x: self.scale(290), y: self.scale(400) };
+                info.ptMinTrackSize = POINT { x: self.scale(SMALLEST.0), y: self.scale(SMALLEST.1) };
             }
             WM_DPICHANGED => {
                 let area = unsafe { &*(lparam.0 as *const RECT) };
@@ -1072,6 +1185,7 @@ impl App {
                 let _ = unsafe { KillTimer(Some(self.window), wparam.0) };
                 match wparam.0 {
                     DEVICES_TIMER => self.update_devices(),
+                    UPDATE_TIMER => self.look_for_updates(),
                     TRAY_TIMER if self.is_on(settings::QUICK_SWITCH) => self.switch_to_next(),
                     TRAY_TIMER => self.show_tray_menu(),
                     _ => {}
@@ -1083,6 +1197,11 @@ impl App {
             }
             TRAY_CLICKED => self.tray_clicked(lparam.0 as u32),
             COME_FORWARD => self.come_forward(),
+            UPDATE_NEWS => {
+                while let Some(news) = self.updates.take() {
+                    self.update_news(news);
+                }
+            }
             WM_CLOSE => {
                 if self.is_on(settings::CLOSE_TO_TRAY) {
                     self.save_window_size();

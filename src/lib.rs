@@ -5,3 +5,4 @@ pub mod device_id;
 pub mod hotkey;
 pub mod keys;
 pub mod settings;
+pub mod update;

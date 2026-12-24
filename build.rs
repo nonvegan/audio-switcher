@@ -11,7 +11,7 @@ fn main() {
     winresource::WindowsResource::new()
         .set_icon("assets/app.ico")
         .set("ProductName", "Audio Switcher")
-        .set("FileDescription", "Audio Switcher (Rust rewrite)")
+        .set("FileDescription", "Audio Switcher")
         .set("LegalCopyright", "Original program: Copyright \u{a9} 2018 Forty One Ltd.")
         .set_manifest(MANIFEST)
         .compile()

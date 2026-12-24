@@ -1,8 +1,8 @@
 //! The settings file: `%LOCALAPPDATA%\AudioSwitcher\AudioSwitcher.json`.
 //!
 //! It is the original program's own file, in the same format, so both programs can use it. Every
-//! value is a text, also numbers and `True`/`False`. Entries that this program doesn't know, such as
-//! the ones for updates, stay as they are.
+//! value is a text, also numbers and `True`/`False`. Entries that this program doesn't know stay as
+//! they are.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ pub const SHOW_DISABLED: &str = "ShowDisabledDevices";
 pub const SHOW_UNKNOWN_IN_HOTKEYS: &str = "ShowUnknownDevicesInHotkeyList";
 pub const SHOW_DISCONNECTED: &str = "ShowDisconnectedDevices";
 pub const DEVICE_ICON_IN_TRAY: &str = "ShowDPDeviceIconInTray";
+
+pub const TELL_ABOUT_UPDATES: &str = "UpdateNotificationsEnabled";
 
 pub const HOTKEYS: &str = "HotKeys";
 pub const FAVOURITES: &str = "FavouriteDevices";
@@ -56,9 +58,12 @@ impl Settings {
         self.values.get(name).map_or("", String::as_str)
     }
 
-    /// Switches are off when they are missing.
+    /// Switches are off when they are missing, except the one for updates.
     pub fn is_on(&self, name: &str) -> bool {
-        self.text(name).trim().eq_ignore_ascii_case("true")
+        match self.text(name).trim() {
+            "" => name == TELL_ABOUT_UPDATES,
+            value => value.eq_ignore_ascii_case("true"),
+        }
     }
 
     pub fn number(&self, name: &str, default: i32) -> i32 {

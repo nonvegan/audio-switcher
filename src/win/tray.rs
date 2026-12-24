@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS,
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 
@@ -39,8 +39,16 @@ impl Tray {
     }
 
     pub fn warn(&self, title: &str, text: &str) {
+        self.say(title, text, NIIF_WARNING);
+    }
+
+    pub fn tell(&self, title: &str, text: &str) {
+        self.say(title, text, NIIF_INFO);
+    }
+
+    fn say(&self, title: &str, text: &str, picture: NOTIFY_ICON_INFOTIP_FLAGS) {
         let mut data = self.data(NIF_INFO);
-        data.dwInfoFlags = NIIF_WARNING;
+        data.dwInfoFlags = picture;
         copy_text(title, &mut data.szInfoTitle);
         copy_text(text, &mut data.szInfo);
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
