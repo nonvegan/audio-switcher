@@ -1,10 +1,17 @@
-<img src="assets/app.svg" alt="A white music note on a rust-coloured disc" width="80">
+<div align="center">
+
+<img src="assets/logo.png" alt="A rust-coloured music note" width="96">
 
 # Audio Switcher
 
-A small Windows program that changes the default sound device from the tray, with a hotkey or from its window. One file
-of about 0.6 MB, without .NET. Written in Rust, after [Audio Switcher](https://github.com/xenolightning/AudioSwitcher_v1)
-1.8.0.142 by Sean Chapman.
+Change the default Windows sound device from the tray, with a hotkey or from its window.
+
+[Download](../../releases/latest) · [Updates](#updates) · [Build](#build) · [How it works](#how-it-works)
+
+</div>
+
+One file of about 0.6 MB, without .NET. Written in Rust, after
+[Audio Switcher](https://github.com/xenolightning/AudioSwitcher_v1) 1.8.0.142 by Sean Chapman.
 
 It uses the original's settings file, `%LOCALAPPDATA%\AudioSwitcher\AudioSwitcher.json`, and its "start with Windows"
 entry. So your hotkeys and favourites are there at the first start, and you can go back at any time. Don't run both at
@@ -76,6 +83,6 @@ Left out:
 ## License
 
 Microsoft Public License, like the original: see [LICENSE](LICENSE). The original is Copyright © 2018 Forty One Ltd. The
-small pictures in `assets/` come from it. The icon is new: `assets/icon.py` makes `app.ico` from `app.svg`.
+pictures in `assets/` come from it. The note was blue and is now the colour of rust.
 
 This project has no connection with Sean Chapman or Forty One Ltd. Please report problems with it here, not to them.
