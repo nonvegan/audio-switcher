@@ -30,7 +30,7 @@ offers it, and after your yes the program downloads it, replaces itself and star
 there's an update" on the Settings tab: then it only asks after a click on "Check for updates" on the About tab. GitHub
 sees your internet address and the version of the program, as with any download, and nothing else.
 
-A download is only accepted over HTTPS, from the releases of this repository, with the SHA-256 that GitHub gives for it.
+A download is only accepted over HTTPS, from the releases of this repository, with the SHA-256 in `SHA256SUMS`.
 
 ## Build
 

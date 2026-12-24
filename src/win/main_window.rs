@@ -9,7 +9,7 @@ use audio_switcher::cycle::next_devices;
 use audio_switcher::device_id::DeviceId;
 use audio_switcher::hotkey::{ALT, CONTROL, HotKey, SHIFT, WIN};
 use audio_switcher::settings::{self, Settings};
-use audio_switcher::update::{Release, Version};
+use audio_switcher::update::{LATEST, Version};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, RDW_ALLCHILDREN,
@@ -133,7 +133,7 @@ struct App {
     audio: Audio,
     updates: Updates,
     /// The newer release, once we know about one.
-    newer: RefCell<Option<Release>>,
+    newer: Cell<Option<Version>>,
     /// The user is waiting for the answer, so "nothing new" and problems are shown too.
     asked_for_updates: Cell<bool>,
     installing: Cell<bool>,
@@ -294,7 +294,7 @@ impl App {
             tray: Tray::new(window, TRAY_CLICKED),
             audio: Audio::new(window, DEVICES_CHANGED)?,
             updates: Updates::new(window, UPDATE_NEWS),
-            newer: RefCell::default(),
+            newer: Cell::default(),
             asked_for_updates: Cell::new(false),
             installing: Cell::new(false),
             told_about_newer: Cell::new(false),
@@ -787,8 +787,7 @@ impl App {
                 menu.add_line();
             }
         }
-        let newer = self.newer.borrow().as_ref().map(|release| release.version);
-        if let Some(version) = newer {
+        if let Some(version) = self.newer.get() {
             menu.add(UPDATE, &format!("Update to {version}..."), false, !self.installing.get());
         }
         menu.add(OPEN, "Open Preferences", false, true);
@@ -824,9 +823,8 @@ impl App {
 
     fn update_news(&self, news: News) {
         match news {
-            News::Found(release) => {
-                let version = release.version;
-                *self.newer.borrow_mut() = Some(release);
+            News::Found(version) => {
+                self.newer.set(Some(version));
                 if self.asked_for_updates.replace(false) {
                     self.offer_update();
                 } else {
@@ -849,21 +847,20 @@ impl App {
                 self.installing.set(false);
                 let text = format!("The update failed.\n\n{problem}\n\nOpen the download page instead?");
                 if self.ask(&text, MB_YESNO | MB_ICONWARNING) == IDYES {
-                    open(update::PAGE, "");
+                    open(LATEST, "");
                 }
             }
         }
     }
 
     fn offer_update(&self) {
-        let release = self.newer.borrow().clone();
-        let Some(release) = release.filter(|_| !self.installing.get()) else { return };
+        let Some(new) = self.newer.get().filter(|_| !self.installing.get()) else { return };
         // Set now, because the question can be opened a second time from the tray.
         self.installing.set(true);
-        let (new, this) = (release.version, Version::of_this_program());
+        let this = Version::of_this_program();
         let text = format!("Version {new} is available. You have {this}.\n\nDownload it and restart Audio Switcher?");
         if self.ask(&text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-            self.updates.install(release);
+            self.updates.install(new);
         } else {
             self.installing.set(false);
         }
@@ -1125,7 +1122,7 @@ impl App {
             let link = unsafe { &*(lparam.0 as *const NMLINK) };
             let end = link.item.szUrl.iter().position(|unit| *unit == 0).unwrap_or(link.item.szUrl.len());
             match String::from_utf16_lossy(&link.item.szUrl[..end]).as_str() {
-                CHECK_NOW if self.newer.borrow().is_some() => self.offer_update(),
+                CHECK_NOW if self.newer.get().is_some() => self.offer_update(),
                 CHECK_NOW => {
                     self.asked_for_updates.set(true);
                     self.updates.check();

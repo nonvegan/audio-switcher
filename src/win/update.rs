@@ -10,15 +10,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use std::{env, fs, io, thread};
 
-use audio_switcher::update::{Release, Version};
+use audio_switcher::update::{LATEST, Version, read_checksum};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{HSTRING, PCWSTR, w};
-
-pub const PAGE: &str = "https://github.com/nonvegan/audio-switcher/releases/latest";
-const LATEST: &str = "https://api.github.com/repos/nonvegan/audio-switcher/releases/latest";
 
 /// The new program gets this word at its first start.
 pub const JUST_UPDATED: &str = "--just-updated";
@@ -30,7 +27,7 @@ type Problem = Box<dyn std::error::Error + Send + Sync>;
 
 pub enum News {
     /// There is a newer release.
-    Found(Release),
+    Found(Version),
     /// This program is the latest.
     Nothing,
     CheckFailed(String),
@@ -59,14 +56,14 @@ impl Updates {
 
     pub fn check(&self) {
         self.work(|| match latest() {
-            Ok(release) if release.version > Version::of_this_program() => News::Found(release),
+            Ok(version) if version > Version::of_this_program() => News::Found(version),
             Ok(_) => News::Nothing,
             Err(problem) => News::CheckFailed(problem.to_string()),
         });
     }
 
-    pub fn install(&self, release: Release) {
-        self.work(move || match download_and_install(&release) {
+    pub fn install(&self, version: Version) {
+        self.work(move || match download_and_install(version) {
             Ok(()) => News::Installed,
             Err(problem) => News::InstallFailed(problem.to_string()),
         });
@@ -103,15 +100,18 @@ fn old_name(program: &Path) -> PathBuf {
     program.with_extension("exe.old")
 }
 
-fn latest() -> Result<Release, Problem> {
-    Release::read(&download(LATEST)?).ok_or_else(|| "GitHub shows no release that can be used.".into())
+fn latest() -> Result<Version, Problem> {
+    let page = Request::send(LATEST, false)?.leads_to()?;
+    Version::from_page(&page).ok_or_else(|| "GitHub shows no release that can be used.".into())
 }
 
-fn download_and_install(release: &Release) -> Result<(), Problem> {
-    let bytes = download(&release.address)?;
+fn download_and_install(version: Version) -> Result<(), Problem> {
+    let checksums = Request::send(&version.checksums(), true)?.read()?;
+    let right_sha256 = read_checksum(&checksums).ok_or("The release has no checksum.")?;
+    let bytes = Request::send(&version.program(), true)?.read()?;
     let mut sha256 = [0; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, &bytes, &mut sha256) }.ok()?;
-    if sha256 != release.sha256 {
+    if sha256 != right_sha256 {
         return Err("The download is damaged.".into());
     }
     replace(&env::current_exe()?, &bytes)?;
@@ -147,46 +147,74 @@ impl Drop for Handle {
     }
 }
 
-/// Gets a file with HTTPS. Windows checks the certificate, and never follows a link to plain HTTP.
-fn download(address: &str) -> Result<Vec<u8>, Problem> {
-    let (host, path) = address.strip_prefix("https://").and_then(|rest| rest.split_once('/')).ok_or("Not HTTPS.")?;
-    let path = format!("/{path}");
-    let agent = concat!("audio-switcher/", env!("CARGO_PKG_VERSION"));
-    let mut bytes = Vec::new();
-    unsafe {
-        let proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-        let session = Handle::new(WinHttpOpen(&HSTRING::from(agent), proxy, PCWSTR::null(), PCWSTR::null(), 0))?;
-        WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000)?;
-        let server = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            server.0,
-            w!("GET"),
-            &HSTRING::from(path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
+/// A question to a web server. The fields are closed in this order, as Windows wants it.
+struct Request {
+    request: Handle,
+    _server: Handle,
+    _session: Handle,
+}
 
-        let (mut status, mut size) = (0u32, size_of::<u32>() as u32);
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut _),
-            &mut size,
-            std::ptr::null_mut(),
-        )?;
-        if status != 200 {
-            return Err(format!("{host} answered with error {status}.").into());
+impl Request {
+    /// Only HTTPS. Windows checks the certificate, and never follows a link to plain HTTP.
+    fn send(address: &str, follow_links: bool) -> Result<Request, Problem> {
+        let (host, path) = address.strip_prefix("https://").and_then(|rest| rest.split_once('/')).ok_or("Not HTTPS.")?;
+        let path = format!("/{path}");
+        let agent = concat!("audio-switcher/", env!("CARGO_PKG_VERSION"));
+        unsafe {
+            let proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+            let session = Handle::new(WinHttpOpen(&HSTRING::from(agent), proxy, PCWSTR::null(), PCWSTR::null(), 0))?;
+            WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000)?;
+            let server = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
+            let request = Handle::new(WinHttpOpenRequest(
+                server.0,
+                w!("GET"),
+                &HSTRING::from(path),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            ))?;
+            if !follow_links {
+                let off = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+                WinHttpSetOption(Some(request.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&off))?;
+            }
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
+            Ok(Request { request, _server: server, _session: session })
         }
+    }
 
-        let mut part = vec![0; 64 * 1024];
+    /// The address that the answer sends us to.
+    fn leads_to(&self) -> Result<String, Problem> {
+        let status = self.status()?;
+        if status != 302 {
+            return Err(format!("GitHub answered with code {status}.").into());
+        }
+        let mut address = [0u16; 1024];
+        let mut size = size_of_val(&address) as u32;
+        let place = Some(address.as_mut_ptr().cast());
+        unsafe {
+            WinHttpQueryHeaders(
+                self.request.0,
+                WINHTTP_QUERY_LOCATION,
+                PCWSTR::null(),
+                place,
+                &mut size,
+                std::ptr::null_mut(),
+            )?;
+        }
+        Ok(String::from_utf16_lossy(&address[..size as usize / 2]))
+    }
+
+    fn read(&self) -> Result<Vec<u8>, Problem> {
+        let status = self.status()?;
+        if status != 200 {
+            return Err(format!("GitHub answered with code {status}.").into());
+        }
+        let (mut bytes, mut part) = (Vec::new(), vec![0; 64 * 1024]);
         loop {
             let mut read = 0;
-            WinHttpReadData(request.0, part.as_mut_ptr().cast(), part.len() as u32, &mut read)?;
+            unsafe { WinHttpReadData(self.request.0, part.as_mut_ptr().cast(), part.len() as u32, &mut read)? };
             if read == 0 {
                 return Ok(bytes);
             }
@@ -195,5 +223,15 @@ fn download(address: &str) -> Result<Vec<u8>, Problem> {
                 return Err("The download is too large.".into());
             }
         }
+    }
+
+    fn status(&self) -> windows::core::Result<u32> {
+        let (mut status, mut size) = (0u32, size_of::<u32>() as u32);
+        let place = Some(&mut status as *mut u32 as *mut _);
+        let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+        unsafe {
+            WinHttpQueryHeaders(self.request.0, what, PCWSTR::null(), place, &mut size, std::ptr::null_mut())?;
+        }
+        Ok(status)
     }
 }
